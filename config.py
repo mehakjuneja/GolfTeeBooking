@@ -41,6 +41,10 @@ SEED_FACILITIES: Dict[str, Dict[str, str]] = {
 TARGET_COURSE_NAMES = [entry["name"] for entry in SEED_FACILITIES.values()]
 
 
+# A single frozen snapshot of "how should this run behave", built once by
+# load_config() from .env + CLI args and then passed around read-only to
+# every other module (browser, foreup_client, gmail_client). Keeping it in
+# one dataclass means no module reaches into os.environ or argparse itself.
 @dataclass
 class Config:
     foreup_email: str
@@ -58,6 +62,8 @@ class Config:
     browser_data_dir: str = "browser_data"
 
 
+# .env stores booleans as plain strings (e.g. HEADLESS=true); this just
+# normalizes the handful of spellings someone might reasonably type.
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     if raw is None:
@@ -65,6 +71,8 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+# Same idea as _env_bool but for integers (e.g. TARGET_DATE_OFFSET=7); an
+# unset or blank value falls back to `default` instead of raising.
 def _env_int(name: str, default: int) -> int:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -72,6 +80,9 @@ def _env_int(name: str, default: int) -> int:
     return int(raw)
 
 
+# Defines every CLI flag book_tee_time.py accepts. Kept separate from
+# load_config() so the flag definitions (and their --help text) are easy to
+# scan in one place, independent of how the values get validated/combined.
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Automate a Monmouth County golf tee-time booking on foreupsoftware.com.",
@@ -112,6 +123,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# Builds the Config the rest of the app runs on: reads .env, parses CLI
+# args, applies defaults, and validates everything up front so a bad/missing
+# value fails fast here with a clear message instead of surfacing later as a
+# confusing Playwright timeout deep in foreup_client.
 def load_config(argv=None) -> Config:
     load_dotenv()
     args = build_arg_parser().parse_args(argv)
@@ -121,6 +136,8 @@ def load_config(argv=None) -> Config:
     gmail_email = os.getenv("GMAIL_EMAIL", "").strip()
     gmail_app_password = os.getenv("GMAIL_APP_PASSWORD", "").strip()
 
+    # Fail immediately if .env is incomplete, rather than getting partway
+    # through a login or Gmail poll with an empty credential.
     missing = [
         name for name, val in [
             ("FOREUP_EMAIL", foreup_email),
@@ -135,6 +152,9 @@ def load_config(argv=None) -> Config:
             "Copy .env.example to .env and fill in values."
         )
 
+    # We only ever want weekend tee times, so the date logic enforces that
+    # in both paths: reject an explicit --date that isn't Sat/Sun, or walk
+    # the computed default date forward until it lands on one.
     if args.date:
         target_date = date.fromisoformat(args.date)
         if target_date.weekday() not in (5, 6):  # Saturday=5, Sunday=6
@@ -152,6 +172,8 @@ def load_config(argv=None) -> Config:
     if num_players < 1 or num_players > 4:
         raise SystemExit(f"--players must be between 1 and 4 (got {num_players})")
 
+    # --headless/--headed (CLI) take priority over HEADLESS (.env) so a
+    # one-off manual run can always override whatever cron normally uses.
     if args.headless and args.headed:
         raise SystemExit("Cannot pass both --headless and --headed.")
     if args.headless:

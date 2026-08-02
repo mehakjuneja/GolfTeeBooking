@@ -25,14 +25,24 @@ BASE_URL = "https://foreupsoftware.com/index.php/booking/{booking_id}/{course_id
 log = logging.getLogger(__name__)
 
 
+# Raised when a facility genuinely has no tee times for the target date, or
+# (from book()) when the specific slot we picked got taken between search
+# and click.
 class NoSlotsAvailable(RuntimeError):
     pass
 
 
+# Raised when we can't get from "not logged in" to "logged in" at all --
+# distinct from NoSlotsAvailable so book_tee_time.py can tell "the site is
+# broken/credentials are wrong" apart from "just no availability today".
 class LoginFailed(RuntimeError):
     pass
 
 
+# One of the 4 target courses. `key` is our own internal short name (see
+# config.SEED_FACILITIES); booking_id/course_id are foreUP's own IDs, read
+# from the live <select> dropdown, and are what url() needs to link directly
+# to that course's tee-time page.
 @dataclass
 class Facility:
     key: str
@@ -44,12 +54,16 @@ class Facility:
         return BASE_URL.format(booking_id=self.booking_id, course_id=self.course_id)
 
 
+# One bookable tee time, as read off a single time-tile on the page.
 @dataclass
 class Slot:
     facility: Facility
     time_text: str          # e.g. "7:36am"
     time_of_day: dtime
-    slot_index: int         # index within the tile list on that facility page
+    # Position in the tile list at the moment we read it. Used only as a
+    # fallback in book() -- the list can reorder or shrink by the time we
+    # click, so matching by time_text (see book()) is tried first.
+    slot_index: int
     holes: str = ""
     players_remaining: int = 0
     side: str = ""          # "Front" or "Back"
@@ -58,6 +72,9 @@ class Slot:
         return datetime.combine(d, self.time_of_day)
 
 
+# Wraps one Playwright page with every foreUP-specific interaction: logging
+# in, discovering courses, reading available tee times, and booking one.
+# Holds no state of its own beyond the page + config it's given.
 class ForeUpClient:
     def __init__(self, page: Page, config: Config):
         self.page = page
@@ -65,6 +82,9 @@ class ForeUpClient:
 
     # ---------- Login ----------
 
+    # Session check used in two places: right after landing on the site
+    # (to skip login entirely if the persisted browser profile is already
+    # authenticated), and never re-checked after that within a single run.
     async def is_logged_in(self) -> bool:
         # Look for a "logout" link or a user badge -- either indicates a session.
         for sel in [
@@ -79,6 +99,10 @@ class ForeUpClient:
                 return True
         return False
 
+    # Full login flow: reuse a persisted session if we have one, otherwise
+    # fill and submit the real login form. Always ends on the booking-class
+    # picker being resolved (via _select_booking_class), since that screen
+    # blocks everything else on this site regardless of login state.
     async def login(self) -> None:
         seed = "20154"
         await self.page.goto(BASE_URL.format(booking_id=seed, course_id="3780"))
@@ -111,6 +135,10 @@ class ForeUpClient:
         # Some tenants show the booking-class picker again after login.
         await self._select_booking_class()
 
+    # Ad hoc screenshot helper for manual debugging sessions. Not currently
+    # called anywhere in the normal flow (book_tee_time.py has its own
+    # `_screenshot`) -- kept around because it's handy to call directly
+    # while poking at the site interactively.
     async def _debug_screenshot(self, tag: str) -> None:
         try:
             import os, time as _t
@@ -121,6 +149,11 @@ class ForeUpClient:
         except Exception as e:
             log.debug("Could not save debug screenshot %s: %s", tag, e)
 
+    # Used by --login-only. Grabs the outerHTML of every control we care
+    # about (date field, players buttons, tee-time tiles, facility dropdown)
+    # in one shot, so that when the site's markup changes, the fix is
+    # "read this file and update a selector" instead of re-discovering
+    # everything by trial and error in a live browser.
     async def dump_dom_snapshot(self, path: str) -> None:
         """Write outerHTML of key booking controls to `path` for selector-tuning."""
         snippets: Dict[str, str] = {}
@@ -163,6 +196,9 @@ class ForeUpClient:
                 fh.write(f"\n===== {name} =====\n{html}\n")
         log.info("DOM snapshot written to %s", path)
 
+    # Quick presence check (short timeout, no error thrown) used by login()
+    # to decide whether it needs to actively click "Log In" or the form is
+    # already sitting on screen.
     async def _is_login_form_visible(self, timeout_ms: int = 1500) -> bool:
         loc = self.page.locator(
             "#login_email, input[type='email'], input[name='email']"
@@ -203,6 +239,11 @@ class ForeUpClient:
                 "See logs/login_failed_*.png for the browser state."
             )
 
+    # Fills email/password and submits, trying several known button shapes
+    # before giving up and just pressing Enter in the password field. Then
+    # waits for a real logged-in signal (a logout/sign-out link) rather than
+    # just assuming the click worked, since a wrong password silently
+    # reloads the same form instead of erroring visibly.
     async def _submit_login_form(self) -> None:
         email_input = self.page.locator(
             "#login_email, input[type='email'], input[name='email']"
@@ -250,6 +291,15 @@ class ForeUpClient:
 
         Returns True if a class was selected. Safe to call when no such screen
         is present (just returns False).
+
+        Important: this has to be called again after *every* direct
+        navigation to a course URL (see gather_slots_for_facility and book),
+        not just once at login. Navigating straight to a course link resets
+        the session view back to this picker screen, even though you're
+        still logged in -- the site's own UI explicitly warns about this
+        ("use the dropdown, not direct navigation"). Skipping this call is
+        what caused early versions of this script to find "0 slots" on every
+        course except the very first one checked.
         """
         candidates = [
             "button:has-text('Golf Passholder')",
@@ -290,6 +340,10 @@ class ForeUpClient:
         self._save_facility_cache(facilities)
         return self._filter_facilities(facilities)
 
+    # Applies --facility (a case-insensitive substring match on course name)
+    # so a run can be scoped to just one course, e.g. for debugging. Falls
+    # back to all 4 courses if the filter doesn't match anything, rather
+    # than silently searching zero courses.
     def _filter_facilities(self, facilities: List[Facility]) -> List[Facility]:
         if not self.config.facility_filter:
             return facilities
@@ -300,6 +354,10 @@ class ForeUpClient:
             return facilities
         return filtered
 
+    # Reads facility_cache.json back into Facility objects. Currently unused
+    # -- discover_facilities() always treats config.SEED_FACILITIES as the
+    # source of truth and only *writes* the cache (below) for reference.
+    # This exists as the read-side counterpart in case that ever changes.
     def _load_facility_cache(self) -> List[Facility]:
         if not os.path.exists(self.config.facility_cache_path):
             return []
@@ -311,12 +369,19 @@ class ForeUpClient:
             log.warning("Could not read facility cache (%s); will rediscover.", e)
             return []
 
+    # Writes the resolved facility list to disk purely for human inspection
+    # (e.g. checking course IDs without opening a browser) -- nothing in
+    # this codebase reads it back on a normal run.
     def _save_facility_cache(self, facilities: List[Facility]) -> None:
         with open(self.config.facility_cache_path, "w") as fh:
             json.dump([asdict(f) for f in facilities], fh, indent=2)
 
     # ---------- Per-facility slot enumeration ----------
 
+    # Full per-course sequence: navigate there, get past the class picker
+    # again, set the target date and player count, then read whatever tee
+    # times are showing. Returns an empty list (not an error) for a course
+    # with no availability that day.
     async def gather_slots_for_facility(self, facility: Facility) -> List[Slot]:
         log.info("Checking %s...", facility.name)
         await self.page.goto(facility.url())
@@ -328,6 +393,9 @@ class ForeUpClient:
         await self._set_players(self.config.num_players)
         return await self._read_slot_list(facility)
 
+    # Checks every facility in turn and returns the single earliest slot
+    # across all of them combined (not per-course) -- e.g. if North has
+    # nothing before 1pm but South has an 8am opening, South's 8am wins.
     async def find_earliest(self, facilities: List[Facility]) -> Slot:
         all_slots: List[Slot] = []
         for facility in facilities:
@@ -352,6 +420,13 @@ class ForeUpClient:
 
     # ---------- Booking ----------
 
+    # Clicks the chosen tee-time tile. This is the point of no return for a
+    # single attempt: the click itself starts the site's 5-minute hold and
+    # triggers the "Booking Code" email -- nothing before this line touches
+    # a real reservation. find_earliest() may have left the browser on a
+    # different course's page (it checks all 4 in a loop), so this
+    # re-navigates when needed, going through the same class-picker +
+    # date/players setup as gather_slots_for_facility.
     async def book(self, slot: Slot) -> None:
         """Click the chosen slot, handle any booking-code prompt, click final Book Time."""
         log.info("Booking %s at %s...", slot.facility.name, slot.time_text)
@@ -363,6 +438,9 @@ class ForeUpClient:
             await self._select_date(self.config.target_date)
             await self._set_players(self.config.num_players)
 
+        # Whether or not we just navigated, wait for real tiles to exist
+        # before touching them -- see the identical comment in
+        # _read_slot_list for why this can't just check the wrapper div.
         await self.page.wait_for_selector("#times .time.time-tile")
 
         time_items = self.page.locator("#times .time.time-tile")
@@ -385,6 +463,9 @@ class ForeUpClient:
             target_item = time_items.nth(slot.slot_index)
 
         # Some layouts have a dedicated book button; others expect a click on the row.
+        # On this site there's no per-tile button -- clicking the tile itself
+        # opens the "Book Time" modal, which is what actually starts the
+        # hold and sends the code email.
         book_button = target_item.locator(
             "a.book-btn, .btn-book, button:has-text('Book'), a:has-text('Book Now')"
         ).first
@@ -393,6 +474,12 @@ class ForeUpClient:
         else:
             await target_item.click()
 
+    # Types the booking code into the "Book Time" modal that book() just
+    # opened. #reservation_confirmation_uid is the real field id on this
+    # site (found by inspecting the live modal's HTML) -- it doesn't contain
+    # the word "code" anywhere, so the generic name/placeholder fallback
+    # selectors after it exist only for other foreUP tenants that might use
+    # different markup, and wouldn't have matched this one on their own.
     async def enter_booking_code(self, code: str) -> None:
         code_input = self.page.locator(
             "#reservation_confirmation_uid, #booking-code-input, input[name*='code' i], input[placeholder*='code' i]"
@@ -406,6 +493,15 @@ class ForeUpClient:
         # No separate submit for the code -- finalize_booking() clicks the
         # modal's single "Book Time" button, which submits code + booking together.
 
+    # Clicks the modal's final "Book Time" button, which submits the code
+    # and the reservation together. This button is wired to an *invisible*
+    # reCAPTCHA (fires automatically, no visible checkbox) -- but Google can
+    # escalate that to a visible image challenge if it judges the traffic as
+    # bot-like (e.g. many rapid attempts in a short window, as happened
+    # during testing). If that happens, this click effectively does nothing
+    # useful and the confirmation wait below will time out; that situation
+    # has to be resolved by a human looking at the actual browser, not by
+    # retrying this function harder.
     async def finalize_booking(self) -> None:
         for sel in [
             "button:has-text('Book Time')",
@@ -434,6 +530,12 @@ class ForeUpClient:
 
     # ---------- Internal helpers ----------
 
+    # Called after every navigation. The site is a hash-routed single-page
+    # app, so a plain page-load doesn't mean the actual booking widget has
+    # rendered yet -- this waits for any one of the several possible "the
+    # app has hydrated" landmarks, since which one appears depends on
+    # whether we land on the class picker, an already-set-up booking page,
+    # or a fresh datepicker.
     async def _wait_for_spa(self) -> None:
         try:
             await self.page.wait_for_load_state("domcontentloaded")
@@ -449,6 +551,11 @@ class ForeUpClient:
         """Set the date via the #date-field input (MM-DD-YYYY)."""
         date_field = self.page.locator("#date-field").first
         try:
+            # 15s, not a shorter value: a fresh navigation to a different
+            # course can take noticeably longer to fully hydrate than
+            # re-using the page we're already on, and a too-short timeout
+            # here previously caused this to silently skip setting the date
+            # on 3 of 4 courses.
             await date_field.wait_for(state="visible", timeout=15000)
         except PWTimeoutError:
             log.warning("Date field not visible; skipping date change.")
@@ -464,6 +571,9 @@ class ForeUpClient:
         # Wait for the tile list to refresh.
         await self.page.wait_for_timeout(800)
 
+    # Clicks the "1/2/3/4/Any" player-count button matching num_players.
+    # Same 15s reasoning as _select_date -- this runs right after a
+    # navigation and needs to tolerate slow hydration on some course pages.
     async def _set_players(self, num_players: int) -> None:
         selector = f".players a[data-value='{num_players}']"
         loc = self.page.locator(selector).first
@@ -474,6 +584,9 @@ class ForeUpClient:
         except PWTimeoutError:
             log.warning("Player button %s not found; leaving default.", selector)
 
+    # Reads every visible tee-time tile into a Slot. Assumes the date and
+    # player filters are already set (gather_slots_for_facility/book do that
+    # first) -- this function only reads what's currently on screen.
     async def _read_slot_list(self, facility: Facility) -> List[Slot]:
         try:
             # Wait for actual tiles to render, not just the (always-present)
@@ -531,6 +644,10 @@ class ForeUpClient:
         return slots
 
 
+# Turns a tile's visible time label (e.g. "7:36am") into a real time object
+# so slots can be sorted chronologically. Returns None for anything that
+# doesn't look like a time, which callers treat as "skip this tile" rather
+# than crashing on unexpected markup.
 def _parse_time_string(s: str) -> Optional[dtime]:
     m = re.search(r"(\d{1,2}):(\d{2})\s*([ap]m)?", s, re.IGNORECASE)
     if not m:
@@ -547,5 +664,9 @@ def _parse_time_string(s: str) -> Optional[dtime]:
     return dtime(hour, minute)
 
 
+# Converts a course name into a filesystem/key-safe slug (e.g. "Howell
+# Park" -> "howell_park"). Currently unused -- config.SEED_FACILITIES
+# already defines each course's key by hand -- but kept as a ready-made
+# helper if facility discovery ever needs to generate keys automatically.
 def _slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")

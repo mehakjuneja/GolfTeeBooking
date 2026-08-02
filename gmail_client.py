@@ -45,6 +45,11 @@ class BookingCodeNotFound(RuntimeError):
     pass
 
 
+# Pulls plain, readable text out of an email regardless of how it's
+# structured (single-part vs. multipart, plain-text vs. HTML). foreUP's
+# emails are single-part HTML, so this always ends up in the "else" branch
+# below, which is why that branch specifically checks the content type
+# instead of assuming non-multipart automatically means plain text.
 def _decode_body(msg: Message) -> str:
     """Extract text content from an email, preferring text/plain over text/html."""
     plain, html = "", ""
@@ -81,6 +86,10 @@ def _decode_body(msg: Message) -> str:
     return body
 
 
+# Tries each CODE_PATTERNS regex in order (most specific first) against the
+# subject + body combined, and returns the first digit-string it captures.
+# Returns None rather than raising, so the caller can just skip this email
+# and keep looking at older/newer ones instead of the whole poll blowing up.
 def _extract_code(msg: Message) -> Optional[str]:
     body = _decode_body(msg)
     subject = msg.get("Subject", "")
@@ -92,6 +101,9 @@ def _extract_code(msg: Message) -> Optional[str]:
     return None
 
 
+# Opens one IMAP connection for a single search attempt (fetch_booking_code
+# calls this fresh on every poll, rather than holding one connection open,
+# since a long-lived idle IMAP connection can silently drop).
 def _connect(email_addr: str, app_password: str) -> imaplib.IMAP4_SSL:
     try:
         mail = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
@@ -105,6 +117,10 @@ def _connect(email_addr: str, app_password: str) -> imaplib.IMAP4_SSL:
     return mail
 
 
+# Polls the inbox every `poll_interval` seconds, up to `timeout` seconds
+# total, looking for the one email that matters: the "Booking Code" email
+# sent right after we click a tee time. Returns the extracted code as soon
+# as it finds a match; raises BookingCodeNotFound if the deadline passes.
 def fetch_booking_code(
     email_addr: str,
     app_password: str,
@@ -129,10 +145,21 @@ def fetch_booking_code(
                 # granularity so we can't rely on it for a per-run boundary.
                 # SUBJECT filter excludes unrelated foreUP mail (e.g. the
                 # "Reservation Details" confirmation sent after a real booking).
+                #
+                # FROM must be "foreupsoftware.com", not just "foreup": Gmail's
+                # IMAP search matches whole indexed tokens, not raw substrings,
+                # so a search for "foreup" against sender
+                # no-reply@foreupsoftware.com returns zero results even though
+                # "foreup" is textually a substring of it. This was the actual
+                # cause of every early "no code email found" failure -- the
+                # emails were arriving fine, the search just couldn't see them.
                 status, data = mail.search(
                     None, f'(FROM "foreupsoftware.com" SUBJECT "Booking Code" SINCE {since_str})'
                 )
                 if status == "OK" and data and data[0]:
+                    # Newest first: if an earlier attempt this run also sent a
+                    # code email, we want the most recent one, not a stale code
+                    # from a hold that's already expired.
                     for eid in reversed(data[0].split()):
                         status, msg_data = mail.fetch(eid, "(RFC822)")
                         if status != "OK" or not msg_data or not msg_data[0]:
@@ -140,6 +167,9 @@ def fetch_booking_code(
                         msg = email.message_from_bytes(msg_data[0][1])
                         msg_date = email.utils.parsedate_to_datetime(msg["Date"])
                         if msg_date.timestamp() < since_epoch:
+                            # IMAP's SINCE is day-granularity, so this catches
+                            # same-day emails that are still too old (e.g. from
+                            # an earlier run today).
                             continue
                         code = _extract_code(msg)
                         if code:
@@ -151,8 +181,12 @@ def fetch_booking_code(
                 except Exception:
                     pass
         except GmailAuthError:
+            # Not worth retrying -- the password is wrong or IMAP is off,
+            # and that won't fix itself between polls.
             raise
         except Exception as e:
+            # Network blip, etc. -- log and let the loop try again rather
+            # than failing the whole booking attempt over one bad request.
             log.warning("Transient Gmail error, will retry: %s", e)
 
         time.sleep(poll_interval)
